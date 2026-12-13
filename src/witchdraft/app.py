@@ -4570,8 +4570,7 @@ class HearthWindow(QMainWindow):
         self.editor.setCursorWidth(2)
         self.editor.textChanged.connect(self._on_text_changed)
         self.editor.document().contentsChange.connect(self._on_document_contents_change)
-        self._apply_line_spacing()
-        self._load_draft()
+        # The first chapter selection loads the draft and applies line spacing.
 
     def _ensure_project(self) -> None:
         PROJECTS_ROOT.mkdir(parents=True, exist_ok=True)
@@ -4615,7 +4614,6 @@ class HearthWindow(QMainWindow):
         except (TypeError, ValueError):
             self._daily_goal = DEFAULT_DAILY_GOAL
         self._apply_editor_font()
-        self._apply_line_spacing()
         self._sync_editor_settings_actions()
 
         # Reset Exhale session state on project load
@@ -4941,10 +4939,18 @@ class HearthWindow(QMainWindow):
         finally:
             self._suspend_note_offset_updates = False
 
-    def _save_draft(self, text: str) -> None:
-        self._project_service.save_draft(self._current_chapter_path, text)
-        if self._current_chapter_path:
-            self._chapter_word_counts[self._current_chapter_path] = self._count_words(text)
+    def _save_draft(self, text: str) -> bool:
+        path = self._current_chapter_path
+        if path is None or self._suspend_note_offset_updates:
+            return False
+        try:
+            self._project_service.save_draft(path, text)
+        except OSError as exc:
+            LOGGER.exception("Failed to save chapter %s", path)
+            self.status_bar.setText(f"Unsaved changes · {exc} · Retry with Ctrl+S")
+            return False
+        self._chapter_word_counts[path] = self._count_words(text)
+        return True
 
     def _load_chapters(self) -> None:
         if not self._db_path or not self._chapters_dir:
@@ -5766,7 +5772,8 @@ class HearthWindow(QMainWindow):
 
     def _on_text_changed(self) -> None:
         text = self.editor.toPlainText()
-        self._save_draft(text)
+        if not self._save_draft(text):
+            return
         self._update_status(text)
         self._update_echo(text)
         if self._exhale_target is not None:
@@ -5785,7 +5792,7 @@ class HearthWindow(QMainWindow):
         chars_removed: int,
         chars_added: int,
     ) -> None:
-        if self._suspend_note_offset_updates:
+        if self._current_chapter_path is None or self._suspend_note_offset_updates:
             return
         changed = self._annotation_manager.handle_document_change(
             self._db_path,
@@ -6584,7 +6591,8 @@ class HearthWindow(QMainWindow):
 
     def _manual_save(self) -> None:
         text = self.editor.toPlainText()
-        self._save_draft(text)
+        if not self._save_draft(text):
+            return
         self._update_status(text)
 
     def changeEvent(self, event) -> None:
