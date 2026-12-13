@@ -49,6 +49,8 @@ from PyQt6.QtGui import (
     QPainterPath,
     QPen,
     QShortcut,
+    QSyntaxHighlighter,
+    QTextFormat,
     QTextBlockFormat,
     QTextCharFormat,
     QTextCursor,
@@ -400,6 +402,61 @@ def run_spacy_scan(text: str, db_path: Path) -> None:
     return run_basic_spacy_scan(text, db_path)
 
 
+class BreadcrumbButton(QPushButton):
+    """Let each title shrink independently without losing its full tooltip."""
+
+    def __init__(self, title: str):
+        super().__init__(title)
+        self._full = title
+        self.setMinimumWidth(60)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+
+    def set_title(self, title: str) -> None:
+        self._full = title
+        self.setAccessibleName(title)
+        self._fit()
+
+    def _fit(self):
+        label = self.fontMetrics().elidedText(
+            self._full, Qt.TextElideMode.ElideRight, max(1, self.width() - 18)
+        ).replace("&", "&&")
+        if self.text() != label:
+            self.setText(label)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit()
+
+
+class ManuscriptHighlighter(QSyntaxHighlighter):
+    """Decorate Markdown in the layout only. Qt indexes text in UTF-16 units."""
+
+    def highlightBlock(self, text):
+        heading = re.match(r"^(#{1,6})\s+(.+)", text)
+        if heading:
+            level = len(heading[1])
+            style = QTextCharFormat()
+            style.setFontWeight(int(QFont.Weight.Bold))
+            style.setForeground(QColor("#674031" if level == 2 else "#432c32"))
+            style.setProperty(QTextFormat.Property.FontSizeAdjustment, {1: 2, 3: 1}.get(level, 0))
+            self.setFormat(0, self.currentBlock().length() - 1, style)
+            self.setFormat(0, level, QColor("#957d70"))
+            return
+        if "*" not in text:
+            return
+        for match in re.finditer(r"(?<![\\*])(\*{1,2})(?![\s*])([^*]+?)(?<!\s)\1(?!\*)", text):
+            style = QTextCharFormat()
+            if len(match[1]) == 2:
+                style.setFontWeight(int(QFont.Weight.Bold))
+            else:
+                style.setFontItalic(True)
+            start = len(text[:match.start()].encode("utf-16-le")) // 2
+            length = len(match[0].encode("utf-16-le")) // 2
+            self.setFormat(start, length, style)
+            for edge in (start, start + length - len(match[1])):
+                self.setFormat(edge, len(match[1]), QColor("#957d70"))
+
+
 class TitleBar(QFrame):
     def __init__(
         self,
@@ -416,7 +473,7 @@ class TitleBar(QFrame):
         self._scan_status = "⟳ Scanning..."
         self.setObjectName("title-bar")
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(12, 6, 12, 6)
+        layout.setContentsMargins(12, 10, 12, 10)
         layout.setSpacing(8)
 
         self.nav_button = QPushButton("≡")
@@ -434,27 +491,21 @@ class TitleBar(QFrame):
         self.left_sep_one.setObjectName("top-separator")
         layout.addWidget(self.left_sep_one)
 
-        self.project_button = QPushButton("No Project")
+        self.project_button = BreadcrumbButton("No Project")
         self.project_button.setObjectName("project-button")
         self.project_button.setToolTip("Project Settings")
         self.project_button.clicked.connect(on_project)
-        layout.addWidget(self.project_button)
+        layout.addWidget(self.project_button, 1)
 
         self.left_sep_two = QLabel("|")
         self.left_sep_two.setObjectName("top-separator")
         layout.addWidget(self.left_sep_two)
 
-        self.chapter_button = QPushButton("No Chapter")
+        self.chapter_button = BreadcrumbButton("No Chapter")
         self.chapter_button.setObjectName("chapter-button")
         self.chapter_button.setToolTip("Chapter list (Ctrl+\\)")
         self.chapter_button.clicked.connect(on_chapter)
-        layout.addWidget(self.chapter_button)
-
-        self.session_meta_label = QLabel("saved · 0 words")
-        self.session_meta_label.setObjectName("session-meta-label")
-        layout.addWidget(self.session_meta_label)
-
-        layout.addStretch(1)
+        layout.addWidget(self.chapter_button, 1)
 
         self.beats_button = QPushButton("⊞ Beats")
         self.beats_button.setObjectName("beats-button")
@@ -501,16 +552,27 @@ class TitleBar(QFrame):
 
     def set_project_name(self, name: str) -> None:
         value = name.strip() if name else "No Project"
-        self.project_button.setText(value)
+        self.project_button.set_title(value)
         self.project_button.setToolTip(f"{value}\n(Project Settings)")
 
     def set_chapter_name(self, name: str) -> None:
         value = name.strip() if name else "No Chapter"
-        self.chapter_button.setText(value)
+        self.chapter_button.set_title(value)
         self.chapter_button.setToolTip(f"{value}\n(Ctrl+\\)")
 
-    def set_session_meta(self, *, save_state: str, word_count: int) -> None:
-        self.session_meta_label.setText(f"{save_state} · {word_count:,} words")
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        wide = event.size().width() >= 1020
+        self.title.setVisible(wide)
+        self.left_sep_one.setVisible(wide)
+        compact = event.size().width() < 1010
+        for button, short, full in (
+            (self.beats_button, "Beats", "⊞ Beats"),
+            (self.constellation_button, "Map", "✦ Constellation"),
+            (self.characters_button, "Cast", "⬡ Characters"),
+            (self.fullscreen_button, "F11", "⤢ Fullscreen"),
+        ):
+            button.setText(short if compact else full)
 
     def set_scan_status(self, status: str) -> None:
         self._scan_status = status
@@ -545,7 +607,11 @@ class TypewriterShell(QWidget):
         self.left_margin.setObjectName("left-margin")
         self.right_margin = QWidget()
         self.right_margin.setObjectName("right-margin")
-        self.right_layout = QVBoxLayout(self.right_margin)
+        self.echo_container = QWidget(self.right_margin)
+        side_layout = QVBoxLayout(self.right_margin)
+        side_layout.setContentsMargins(0, 0, 0, 0)
+        side_layout.addWidget(self.echo_container)
+        self.right_layout = QVBoxLayout(self.echo_container)
         self.right_layout.setContentsMargins(12, 16, 12, 16)
         self.right_layout.addStretch(1)
 
@@ -553,58 +619,31 @@ class TypewriterShell(QWidget):
         self.echo_label.setObjectName("echo-label")
         self.echo_label.setVisible(False)
         self.echo_label.setWordWrap(True)
+        self.echo_label.setMaximumWidth(260)
         self.right_layout.insertWidget(0, self.echo_label, alignment=Qt.AlignmentFlag.AlignTop)
 
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setContentsMargins(0, 14, 0, 0)
         layout.setSpacing(0)
-        layout.addWidget(self.left_margin)
-        layout.addWidget(self.editor)
-        layout.addWidget(self.right_margin)
-
-        self.editor.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Expanding)
-        self.left_margin.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Expanding)
-        self.right_margin.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Expanding)
-
-        # Apply warm, cozy margin styling with rounded inner edges
-        margin_style = f"""
-            QWidget#left-margin {{
-                background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
-                    stop:0 {APP_BG}, stop:0.7 {APP_BG}, stop:1 #FAF9F6);
-                border-top-right-radius: 16px;
-                border-bottom-right-radius: 16px;
-            }}
-            QWidget#right-margin {{
-                background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
-                    stop:0 #FAF9F6, stop:0.3 {APP_BG}, stop:1 {APP_BG});
-                border-top-left-radius: 16px;
-                border-bottom-left-radius: 16px;
-            }}
-        """
-        self.left_margin.setStyleSheet(margin_style)
-        self.right_margin.setStyleSheet(margin_style)
+        # The paper has a maximum measure, never a fixed minimum window width.
+        for side in (self.left_margin, self.right_margin):
+            side.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
+            side.setStyleSheet(f"background-color: {APP_BG};")
+        self.editor.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.editor.setMaximumWidth(900)
+        self.editor.document().setDocumentMargin(36)
+        layout.addWidget(self.left_margin, 1)
+        layout.addWidget(self.editor, 12)
+        layout.addWidget(self.right_margin, 1)
 
     def set_focus_mode(self, enabled: bool) -> None:
         self._focus_mode = enabled
-        self._apply_layout()
-
-    def _apply_layout(self) -> None:
-        if self._focus_mode:
-            padding = 32
-            available = max(320, self.width() - (padding * 2))
-            editor_width = min(TYPEWRITER_COLUMN_MAX_WIDTH, available)
-            margin = max(padding, (self.width() - editor_width) // 2)
-        else:
-            margin = max(32, int(self.width() * 0.2))
-            editor_width = max(320, self.width() - (margin * 2))
-
-        self.left_margin.setFixedWidth(margin)
-        self.right_margin.setFixedWidth(margin)
-        self.editor.setFixedWidth(editor_width)
+        self.editor.setMaximumWidth(TYPEWRITER_COLUMN_MAX_WIDTH if enabled else 900)
 
     def resizeEvent(self, event) -> None:
-        self._apply_layout()
         super().resizeEvent(event)
+        # Keep space symmetrical when there is no room for a readable note.
+        self.echo_container.setVisible(event.size().width() >= 1280)
 
 
 class ProjectManagerDialog(QDialog):
@@ -927,7 +966,7 @@ class StatusBar(QWidget):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("status-bar")
-        self.setFixedHeight(28)
+        self.setFixedHeight(34)
         
         layout = QHBoxLayout(self)
         layout.setContentsMargins(16, 4, 16, 4)
@@ -936,13 +975,15 @@ class StatusBar(QWidget):
         self.label.setStyleSheet(f"""
             QLabel {{
                 background-color: {BG_DEEP};
-                color: {TEXT_FAINT};
+                color: #c7b8a7;
                 font-family: "Georgia", serif;
-                font-size: 11px;
+                font-size: 12px;
                 border: none;
                 padding: 0;
             }}
         """)
+        self.label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         layout.addWidget(self.label, stretch=1)
     
     def setText(self, text: str) -> None:
@@ -4067,6 +4108,16 @@ class HearthWindow(QMainWindow):
                 border: none;
                 selection-background-color: {SELECTION_BG};
                 selection-color: {BG_SURFACE};
+                border-radius: 6px;
+            }}
+            QTextEdit#hearth QScrollBar:vertical {{
+                background: {BG_SURFACE};
+                width: 9px;
+            }}
+            QTextEdit#hearth QScrollBar::handle:vertical {{
+                background: #ab9581;
+                border-radius: 4px;
+                min-height: 36px;
             }}
         """)
         self.editor.installEventFilter(self)
@@ -4074,6 +4125,7 @@ class HearthWindow(QMainWindow):
         self.editor.customContextMenuRequested.connect(self._show_editor_context_menu)
 
         self.shell = TypewriterShell(self.editor)
+        self._manuscript_highlighter = ManuscriptHighlighter(self.editor.document())
 
         self._central_shell = QWidget()
         self._central_shell.setObjectName("central-shell")
@@ -4303,18 +4355,12 @@ class HearthWindow(QMainWindow):
             QLabel#top-separator {{
                 font-family: "Georgia", serif;
                 font-size: 11px;
-                color: {TEXT_FAINT};
+                color: #bdac9a;
                 padding: 0 2px;
-            }}
-            QLabel#session-meta-label {{
-                font-family: "Georgia", serif;
-                font-size: 11px;
-                color: {TEXT_FAINT};
-                padding: 0 8px 0 4px;
             }}
             QPushButton#project-button, QPushButton#chapter-button {{
                 background-color: transparent;
-                color: {TEXT_SECONDARY};
+                color: #ded3c2;
                 border: none;
                 padding: 2px 4px;
                 font-family: "Georgia", serif;
@@ -4322,20 +4368,23 @@ class HearthWindow(QMainWindow):
                 text-align: left;
             }}
             QPushButton#project-button:hover, QPushButton#chapter-button:hover {{
-                color: {TEXT_PRIMARY};
+                color: #f6ce87;
             }}
             QPushButton#nav-button, QPushButton#beats-button, QPushButton#constellation-button, QPushButton#characters-button, QPushButton#actions-button, QPushButton#fullscreen-button {{
                 background-color: transparent;
-                color: {TEXT_SECONDARY};
+                color: #ded3c2;
                 border: 1px solid {BORDER_SOFT};
                 border-radius: 6px;
-                padding: 4px 12px;
+                padding: 6px 9px;
                 font-family: "Georgia", serif;
-                font-size: 12px;
+                font-size: 13px;
+            }}
+            QPushButton#characters-button, QPushButton#actions-button {{
+                padding-right: 21px;
             }}
             QPushButton#nav-button:hover, QPushButton#beats-button:hover, QPushButton#constellation-button:hover, QPushButton#characters-button:hover, QPushButton#actions-button:hover, QPushButton#fullscreen-button:hover {{
                 background-color: {BG_CARD};
-                color: {TEXT_PRIMARY};
+                color: #f6ce87;
                 border-color: {SCROLLBAR_HANDLE};
             }}
             QPushButton#nav-button:pressed, QPushButton#beats-button:pressed, QPushButton#constellation-button:pressed, QPushButton#characters-button:pressed, QPushButton#actions-button:pressed, QPushButton#fullscreen-button:pressed,
@@ -4346,7 +4395,7 @@ class HearthWindow(QMainWindow):
             }}
             QPushButton#min-button, QPushButton#close-button {{
                 background-color: transparent;
-                color: {TEXT_FAINT};
+                color: #bdac9a;
                 border: none;
                 font-size: 14px;
                 padding: 0;
@@ -4918,7 +4967,7 @@ class HearthWindow(QMainWindow):
             self._current_chapter_id = None
             self._current_chapter_path = None
             self.title_bar.set_chapter_name("No Chapter")
-            self.title_bar.set_session_meta(save_state="saved", word_count=0)
+            self.status_bar.setText("No chapter selected")
         self._refresh_beats_panel()
 
     def _select_chapter(self, chapter_id: int) -> None:
@@ -5695,17 +5744,12 @@ class HearthWindow(QMainWindow):
             if chapter:
                 chapter_name = chapter[1]
         self.title_bar.set_chapter_name(chapter_name or "No Chapter")
-        self.title_bar.set_session_meta(save_state="saved", word_count=chapter_words)
         
-        # Format: "Chapter 1  ·  2 words  ·  saved just now"
-        # With optional: "↑ 847 / 1000" for Exhale, "· 🜂 3d" for streak
-        parts = []
-        
-        if chapter_name:
-            parts.append(chapter_name)
-        
-        parts.append(f"{chapter_words:,} words")
-        
+        parts = [
+            f"Chapter  {chapter_words:,} words",
+            f"Project  {self._project_word_total():,} words",
+        ]
+
         # Exhale progress (if set)
         if self._exhale_target is not None:
             exhale_words = self._current_exhale_words()
@@ -5781,7 +5825,7 @@ class HearthWindow(QMainWindow):
     def _on_typing_started(self) -> None:
         self._typing_timer.start(3000)
         if not self._controls_dimmed:
-            self._fade_controls(0.1)
+            self._fade_controls(0.9)
             self._controls_dimmed = True
 
     def _on_typing_stopped(self) -> None:
@@ -5789,6 +5833,9 @@ class HearthWindow(QMainWindow):
         self._controls_dimmed = False
 
     def _fade_controls(self, target_opacity: float) -> None:
+        for previous in self._fade_anims:
+            previous.stop()
+            previous.deleteLater()
         self._fade_anims.clear()
         for widget, effect in self._fade_effects.items():
             anim = QPropertyAnimation(effect, b"opacity", self)
