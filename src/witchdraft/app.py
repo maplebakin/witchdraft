@@ -611,7 +611,7 @@ class ProjectManagerDialog(QDialog):
     def __init__(self, projects_root: Path, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("Projects")
-        self.resize(420, 360)
+        self.resize(560, 360)
         self._projects_root = projects_root
         self._selected: Path | None = None
 
@@ -699,7 +699,11 @@ class ProjectManagerDialog(QDialog):
         self.open_button.setObjectName("primary")
         self.cancel_button = QPushButton("Cancel")
         self.cancel_button.setObjectName("secondary")
+        self.import_button = QPushButton("Import manuscript…")
+        self.import_button.setObjectName("secondary")
+        self.import_button.clicked.connect(self._import_manuscript)
         button_row.addWidget(self.new_button)
+        button_row.addWidget(self.import_button)
         button_row.addStretch(1)
         button_row.addWidget(self.open_button)
         button_row.addWidget(self.cancel_button)
@@ -721,6 +725,14 @@ class ProjectManagerDialog(QDialog):
             self.list.addItem(item)
         if self.list.count() > 0:
             self.list.setCurrentRow(0)
+
+    def _import_manuscript(self) -> None:
+        from witchdraft.manuscript_dialog import import_manuscript
+
+        selected = import_manuscript(self, self._projects_root, _create_project)
+        if selected:
+            self._selected = selected
+            self.accept()
 
     def _create_project(self) -> None:
         name, ok = QInputDialog.getText(self, "New Project", "Project name:")
